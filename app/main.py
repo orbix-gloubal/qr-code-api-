@@ -1,10 +1,12 @@
 """QR Code API - Backend mẫu chào giá freelance.
 
-Tính năng: tạo QR (text/URL/thanh toán/custom), giải mã QR từ ảnh upload,
-Dynamic QR (đổi đích không tạo lại mã), API key + phân quyền, webhook,
-mô phỏng thanh toán, lưu trữ ảnh QR, rate limit, xử lý đồng thời (async + threadpool).
+Tính năng: tạo QR (text/URL/VietQR thật chuẩn EMVCo/WiFi/vCard/thanh toán
+mô phỏng/custom JSON, kèm logo, xuất PNG/SVG), giải mã QR từ ảnh upload,
+tạo hàng loạt từ CSV, Dynamic QR (đổi đích không tạo lại mã, giới hạn lượt
+quét, thống kê theo ngày/thiết bị), API key + phân quyền, webhook, mô phỏng
+thanh toán, lưu trữ ảnh QR, rate limit, xử lý đồng thời (async + threadpool).
 """
-import asyncio, base64, hashlib, hmac, io, ipaddress, json, os, secrets, socket, sqlite3, time, uuid
+import asyncio, base64, csv, hashlib, hmac, io, ipaddress, json, os, re, secrets, socket, sqlite3, time, uuid, zipfile
 from collections import defaultdict, deque
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -19,7 +21,9 @@ from fastapi import BackgroundTasks, Depends, FastAPI, File, Header, HTTPExcepti
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
-from PIL import Image
+from PIL import Image, ImageDraw
+
+from app.vietqr import BANKS, parse_vietqr, vcard_payload, vietqr_payload, wifi_payload
 from pydantic import BaseModel, Field
 from qrcode.constants import ERROR_CORRECT_H, ERROR_CORRECT_L, ERROR_CORRECT_M, ERROR_CORRECT_Q
 
@@ -70,10 +74,13 @@ def init_db():
           id TEXT PRIMARY KEY, amount INTEGER, currency TEXT, note TEXT,
           status TEXT, qr_content TEXT, created_at TEXT, paid_at TEXT);
         """)
+        cols = [r[1] for r in c.execute("PRAGMA table_info(dynamic_qr)")]
+        if "max_scans" not in cols:
+            c.execute("ALTER TABLE dynamic_qr ADD COLUMN max_scans INTEGER")
 init_db()
 
-app = FastAPI(title="QR Code API", version="1.0.0",
-              description="RESTful API tạo/giải mã QR, Dynamic QR, webhook, mô phỏng thanh toán.")
+app = FastAPI(title="QR Code API", version="1.1.0",
+              description="RESTful API tạo/giải mã QR, VietQR chuẩn EMVCo, QR WiFi/vCard/logo, tạo hàng loạt CSV, Dynamic QR + thống kê, webhook, mô phỏng thanh toán.")
 app.add_middleware(CORSMiddleware,
                    allow_origins=os.getenv("QR_CORS_ORIGINS", "*").split(","),
                    allow_methods=["*"], allow_headers=["*"])
@@ -105,19 +112,42 @@ def auth(min_role="user"):
 
 EC = {"L": ERROR_CORRECT_L, "M": ERROR_CORRECT_M, "Q": ERROR_CORRECT_Q, "H": ERROR_CORRECT_H}
 
-def make_qr_png(content: str, box_size=10, border=4, ec="M", fg="#000000", bg="#ffffff") -> bytes:
+def make_qr_png(content: str, box_size=10, border=4, ec="M", fg="#000000", bg="#ffffff",
+                logo_bytes: bytes | None = None) -> bytes:
+    if logo_bytes:
+        ec = "H"  # logo che một phần mã, cần mức sửa lỗi cao nhất
     qr = qrcode.QRCode(error_correction=EC[ec], box_size=box_size, border=border)
     qr.add_data(content); qr.make(fit=True)
-    img = qr.make_image(fill_color=fg, back_color=bg)
+    img = qr.make_image(fill_color=fg, back_color=bg).convert("RGB")
+    if logo_bytes:
+        logo = Image.open(io.BytesIO(logo_bytes)).convert("RGBA")
+        side = max(24, img.width // 4)  # logo chiếm tối đa ~25% chiều ngang
+        logo.thumbnail((side, side))
+        pad = max(4, side // 12)
+        box_w, box_h = logo.width + pad * 2, logo.height + pad * 2
+        x, y = (img.width - box_w) // 2, (img.height - box_h) // 2
+        draw = ImageDraw.Draw(img)
+        draw.rounded_rectangle([x, y, x + box_w, y + box_h], radius=pad * 2, fill=bg)
+        img.paste(logo, (x + pad, y + pad), logo)
     buf = io.BytesIO(); img.save(buf, format="PNG"); return buf.getvalue()
+
+def make_qr_svg(content: str, box_size=10, border=4, ec="M") -> bytes:
+    from qrcode.image.svg import SvgPathImage
+    qr = qrcode.QRCode(error_correction=EC[ec], box_size=box_size, border=border,
+                       image_factory=SvgPathImage)
+    qr.add_data(content); qr.make(fit=True)
+    buf = io.BytesIO(); qr.make_image().save(buf); return buf.getvalue()
 
 def now_iso(): return datetime.now(timezone.utc).isoformat()
 
 class GenerateIn(BaseModel):
     content: str | None = Field(default=None, max_length=4000)
-    type: str = "text"  # text | url | payment | custom
+    type: str = "text"  # text | url | vietqr | wifi | vcard | payment | custom
     payment: dict | None = None
+    wifi: dict | None = None
+    vcard: dict | None = None
     custom: dict | None = None
+    logo_base64: str | None = Field(default=None, max_length=2_800_000)  # PNG/JPG ~2MB
     box_size: int = Field(default=10, ge=1, le=40)
     border: int = Field(default=4, ge=0, le=16)
     error_correction: str = "M"
@@ -126,6 +156,25 @@ class GenerateIn(BaseModel):
     save: bool = False
 
 def build_content(body: GenerateIn) -> str:
+    try:
+        if body.type == "vietqr":
+            p = body.payment or {}
+            for f in ("bank", "account"):
+                if f not in p: raise HTTPException(422, f"payment.{f} là bắt buộc")
+            return vietqr_payload(p["bank"], str(p["account"]),
+                                  int(p["amount"]) if p.get("amount") else None,
+                                  p.get("note", ""), bool(p.get("to_card")))
+        if body.type == "wifi":
+            w = body.wifi or {}
+            return wifi_payload(w.get("ssid", ""), w.get("password", ""),
+                                w.get("security", "WPA"), bool(w.get("hidden")))
+        if body.type == "vcard":
+            v = body.vcard or {}
+            return vcard_payload(v.get("name", ""), v.get("phone", ""), v.get("email", ""),
+                                 v.get("org", ""), v.get("title", ""), v.get("url", ""),
+                                 v.get("address", ""))
+    except ValueError as e:
+        raise HTTPException(422, str(e))
     if body.type == "payment":
         p = body.payment or {}
         for f in ("bank", "account", "amount"):
@@ -148,8 +197,20 @@ def health(): return {"status": "ok", "time": now_iso()}
 async def generate(body: GenerateIn, format: str = "json", user=Depends(auth())):
     if body.error_correction not in EC: raise HTTPException(422, "error_correction phải là L/M/Q/H")
     content = build_content(body)
+    if format == "svg":
+        if body.logo_base64: raise HTTPException(422, "Logo chỉ hỗ trợ format=png/json")
+        svg = await run_in_threadpool(make_qr_svg, content, body.box_size, body.border,
+                                      body.error_correction)
+        return Response(svg, media_type="image/svg+xml")
+    logo = None
+    if body.logo_base64:
+        try:
+            logo = base64.b64decode(body.logo_base64, validate=True)
+            Image.open(io.BytesIO(logo)).verify()
+        except Exception:
+            raise HTTPException(422, "logo_base64 không phải ảnh hợp lệ")
     png = await run_in_threadpool(make_qr_png, content, body.box_size, body.border,
-                                  body.error_correction, body.foreground, body.background)
+                                  body.error_correction, body.foreground, body.background, logo)
     saved = None
     if body.save:
         name = hashlib.sha256(png).hexdigest()[:24] + ".png"
@@ -193,6 +254,7 @@ class DynamicIn(BaseModel):
     target_url: str
     name: str = ""
     expires_at: str | None = None
+    max_scans: int | None = Field(default=None, gt=0)  # hết lượt quét thì mã tự tắt
 
 def check_url(u):
     if urlparse(u).scheme not in ("http", "https"):
@@ -204,9 +266,10 @@ def create_dynamic(body: DynamicIn, request: Request, user=Depends(auth()),
     check_url(body.target_url)
     code = secrets.token_urlsafe(6).replace("-", "").replace("_", "")[:8]
     with db() as c:
-        c.execute("INSERT INTO dynamic_qr VALUES (?,?,?,?,?,?,?,0,1)",
+        c.execute("INSERT INTO dynamic_qr(code,name,target_url,owner,created_at,updated_at,"
+                  "expires_at,scan_count,active,max_scans) VALUES (?,?,?,?,?,?,?,0,1,?)",
                   (code, body.name, body.target_url, x_user_id or user["role"],
-                   now_iso(), now_iso(), body.expires_at))
+                   now_iso(), now_iso(), body.expires_at, body.max_scans))
     base = str(request.base_url).rstrip("/")
     return {"code": code, "short_url": f"{base}/r/{code}",
             "qr_url": f"{base}/api/v1/dynamic/{code}/qr.png", "target_url": body.target_url}
@@ -221,8 +284,8 @@ def list_dynamic(user=Depends(auth())):
 def update_dynamic(code: str, body: DynamicIn, user=Depends(auth())):
     check_url(body.target_url)
     with db() as c:
-        cur = c.execute("UPDATE dynamic_qr SET target_url=?, name=?, expires_at=?, updated_at=? WHERE code=?",
-                        (body.target_url, body.name, body.expires_at, now_iso(), code))
+        cur = c.execute("UPDATE dynamic_qr SET target_url=?, name=?, expires_at=?, max_scans=?, updated_at=? WHERE code=?",
+                        (body.target_url, body.name, body.expires_at, body.max_scans, now_iso(), code))
         if cur.rowcount == 0: raise HTTPException(404, "Không tìm thấy mã")
     return {"code": code, "target_url": body.target_url, "updated_at": now_iso()}
 
@@ -249,6 +312,8 @@ def redirect_dynamic(code: str, request: Request, background: BackgroundTasks):
         if not row: raise HTTPException(404, "Mã QR không tồn tại hoặc đã tắt")
         if row["expires_at"] and row["expires_at"] < now_iso():
             raise HTTPException(410, "Mã QR đã hết hạn")
+        if row["max_scans"] and row["scan_count"] >= row["max_scans"]:
+            raise HTTPException(410, "Mã QR đã hết lượt quét")
         c.execute("UPDATE dynamic_qr SET scan_count=scan_count+1 WHERE code=?", (code,))
         c.execute("INSERT INTO scans(code,scanned_at,user_agent,ip) VALUES (?,?,?,?)",
                   (code, now_iso(), request.headers.get("user-agent", ""),
@@ -264,7 +329,28 @@ def dynamic_stats(code: str, user=Depends(auth())):
         if not row: raise HTTPException(404, "Không tìm thấy mã")
         scans = c.execute("SELECT scanned_at,user_agent FROM scans WHERE code=? ORDER BY id DESC LIMIT 50",
                           (code,)).fetchall()
-    return {**dict(row), "recent_scans": [dict(s) for s in scans]}
+        by_day = c.execute("SELECT substr(scanned_at,1,10) AS day, COUNT(*) AS scans FROM scans "
+                           "WHERE code=? GROUP BY day ORDER BY day DESC LIMIT 30", (code,)).fetchall()
+        uas = [r[0] or "" for r in c.execute("SELECT user_agent FROM scans WHERE code=?", (code,))]
+        unique_ips = c.execute("SELECT COUNT(DISTINCT ip) FROM scans WHERE code=?", (code,)).fetchone()[0]
+    devices, browsers = defaultdict(int), defaultdict(int)
+    for ua in uas:
+        devices[device_of(ua)] += 1; browsers[browser_of(ua)] += 1
+    return {**dict(row), "recent_scans": [dict(s) for s in scans],
+            "by_day": [dict(d) for d in by_day], "by_device": dict(devices),
+            "by_browser": dict(browsers), "unique_ips": unique_ips}
+
+def device_of(ua: str) -> str:
+    u = ua.lower()
+    if any(k in u for k in ("ipad", "tablet")): return "tablet"
+    if any(k in u for k in ("mobile", "iphone", "android")): return "mobile"
+    return "desktop" if u else "unknown"
+
+def browser_of(ua: str) -> str:
+    for name, key in (("Edge", "edg/"), ("Chrome", "chrome/"), ("Firefox", "firefox/"),
+                      ("Safari", "safari/")):
+        if key in ua.lower(): return name
+    return "other" if ua else "unknown"
 
 # ---------- Webhook ----------
 class WebhookIn(BaseModel):
@@ -324,8 +410,12 @@ class PaymentIn(BaseModel):
 @app.post("/api/v1/payments/qr", status_code=201)
 async def create_payment(body: PaymentIn, user=Depends(auth())):
     pid = "pay_" + uuid.uuid4().hex[:12]
-    content = (f"VIETQR-SIM|bank={body.bank}|account={body.account}|amount={body.amount}"
-               f"|currency={body.currency}|note={body.note}|ref={pid}")
+    try:
+        content = vietqr_payload(body.bank, body.account, body.amount,
+                                 (body.note or pid)[:50])
+    except ValueError:
+        content = (f"VIETQR-SIM|bank={body.bank}|account={body.account}|amount={body.amount}"
+                   f"|currency={body.currency}|note={body.note}|ref={pid}")
     with db() as c:
         c.execute("INSERT INTO payments VALUES (?,?,?,?,?,?,?,NULL)",
                   (pid, body.amount, body.currency, body.note, "pending", content, now_iso()))
@@ -349,6 +439,54 @@ def simulate_paid(pid: str, background: BackgroundTasks, user=Depends(auth("admi
         row = c.execute("SELECT * FROM payments WHERE id=?", (pid,)).fetchone()
     background.add_task(fire_webhooks, "payment.paid", dict(row))
     return dict(row)
+
+# ---------- Ngân hàng, kiểm tra VietQR, tạo hàng loạt ----------
+@app.get("/api/v1/banks")
+def list_banks(user=Depends(auth())):
+    return [{"code": c, "bin": b, "name": n} for c, (b, n) in sorted(BANKS.items())]
+
+class ParseIn(BaseModel):
+    payload: str = Field(max_length=4000)
+
+@app.post("/api/v1/qr/vietqr/parse")
+def vietqr_parse(body: ParseIn, user=Depends(auth())):
+    try:
+        return parse_vietqr(body.payload)
+    except ValueError as e:
+        raise HTTPException(422, str(e))
+
+@app.post("/api/v1/qr/batch")
+async def batch_csv(file: UploadFile = File(...), user=Depends(auth())):
+    """Upload CSV (cột: content[,name]) -> ZIP chứa PNG từng mã + manifest.csv.
+    Tối đa 200 dòng, hợp để in QR bàn/menu/sản phẩm hàng loạt cho cửa hàng."""
+    raw = await file.read()
+    if len(raw) > MAX_UPLOAD: raise HTTPException(413, "File CSV tối đa 5MB")
+    try:
+        rows = list(csv.DictReader(io.StringIO(raw.decode("utf-8-sig"))))
+    except Exception:
+        raise HTTPException(422, "File không phải CSV UTF-8 hợp lệ")
+    if not rows or "content" not in (rows[0] or {}):
+        raise HTTPException(422, "CSV cần cột 'content' (và tùy chọn cột 'name')")
+    if len(rows) > 200: raise HTTPException(422, "Tối đa 200 mã mỗi lần")
+    def build_zip():
+        buf = io.BytesIO(); manifest = []
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+            for i, row in enumerate(rows, 1):
+                content = (row.get("content") or "").strip()
+                if not content: continue
+                name = re.sub(r"[^A-Za-z0-9._-]+", "-", (row.get("name") or f"qr-{i}").strip())[:60]
+                fname = f"{i:03d}-{name}.png"
+                z.writestr(fname, make_qr_png(content))
+                manifest.append({"file": fname, "content": content})
+            m = io.StringIO(); w = csv.DictWriter(m, fieldnames=["file", "content"])
+            w.writeheader(); w.writerows(manifest)
+            z.writestr("manifest.csv", m.getvalue())
+        return buf.getvalue(), len(manifest)
+    data, count = await run_in_threadpool(build_zip)
+    if count == 0: raise HTTPException(422, "CSV không có dòng content nào")
+    return Response(data, media_type="application/zip", headers={
+        "Content-Disposition": 'attachment; filename="qr-batch.zip"',
+        "X-QR-Count": str(count)})
 
 @app.get("/", response_class=HTMLResponse)
 def demo():
