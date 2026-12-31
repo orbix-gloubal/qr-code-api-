@@ -83,3 +83,14 @@ curl -X PUT http://localhost:8000/api/v1/dynamic/<code> \
 Chuỗi QR thanh toán trong bản mẫu là định dạng mô phỏng (`VIETQR-SIM|...`).
 Khi tích hợp thật, thay bằng chuẩn EMVCo/VietQR của ngân hàng/cổng thanh toán
 và xác thực callback theo tài liệu của đối tác.
+
+## Giấy phép / License
+
+© 2026 Đinh Văn Ngọc (Orbix AI). Bảo lưu mọi quyền.
+Mã nguồn được công khai chỉ để xem và đánh giá năng lực. Không được sao chép,
+phân phối, sửa đổi hoặc sử dụng cho mục đích thương mại khi chưa có sự đồng ý
+bằng văn bản của tác giả.
+
+All rights reserved. This source code is publicly visible for viewing and
+evaluation purposes only. No permission is granted to copy, distribute, modify,
+or use it commercially without prior written consent from the author.
