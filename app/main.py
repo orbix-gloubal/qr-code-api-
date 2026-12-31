@@ -26,10 +26,10 @@ from fastapi import BackgroundTasks, Depends, FastAPI, File, Header, HTTPExcepti
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFont
 
 from app import product
-from app.pages import DASHBOARD, LANDING
+from app.pages import DASHBOARD, LANDING, SHOP
 from app.vietqr import BANKS, parse_vietqr, vcard_payload, vietqr_payload, wifi_payload
 from pydantic import BaseModel, Field
 from qrcode.constants import ERROR_CORRECT_H, ERROR_CORRECT_L, ERROR_CORRECT_M, ERROR_CORRECT_Q
@@ -162,7 +162,8 @@ async def guard(request: Request, call_next):
     return resp
 
 # Endpoint tính vào hạn mức tháng của gói (đăng nhập/xem hạn mức không tính)
-_COUNTED = ("/api/v1/qr/", "/api/v1/dynamic", "/api/v1/payments", "/api/v1/banks")
+_COUNTED = ("/api/v1/qr/", "/api/v1/dynamic", "/api/v1/payments", "/api/v1/banks",
+            "/api/v1/print", "/v2/generate")
 
 def _principal(x_api_key: str, authorization: str):
     """Nhận diện người gọi: key môi trường (chủ hệ thống), API key khách
@@ -354,7 +355,21 @@ def qr_file(name: str, user=Depends(auth())):
         raise HTTPException(404, "Không tìm thấy file")
     return Response(path.read_bytes(), media_type="image/png")
 
+MAX_IMAGE_PIXELS = 40_000_000  # chống ảnh "bom" làm sập bộ giải mã
+
 def decode_image(data: bytes):
+    try:
+        with Image.open(io.BytesIO(data)) as probe:
+            if probe.format not in ("PNG", "JPEG", "WEBP", "BMP"):
+                raise ValueError("Chỉ nhận ảnh PNG/JPEG/WEBP/BMP")
+            if probe.width * probe.height > MAX_IMAGE_PIXELS \
+                    or probe.width > 10000 or probe.height > 10000:
+                raise ValueError("Ảnh quá lớn (tối đa 10000x10000, 40 triệu điểm ảnh)")
+            probe.verify()
+    except ValueError:
+        raise
+    except Exception:
+        raise ValueError("File không phải ảnh hợp lệ")
     arr = np.frombuffer(data, np.uint8)
     img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
     if img is None: raise ValueError("File không phải ảnh hợp lệ")
@@ -376,6 +391,16 @@ async def decode(file: UploadFile = File(...), user=Depends(auth())):
         raise HTTPException(422, str(e))
     return {"count": len(results), "results": results}
 
+def _ip(request: Request) -> str:
+    return request.client.host if request.client else ""
+
+def _audit(user, action, detail="", request=None, title="", owner_id=None):
+    """Ghi nhật ký + cảnh báo chủ quán cho thay đổi nhạy cảm."""
+    uid = owner_id or user.get("user_id")
+    with db() as c:
+        product.audit_and_notify(c, uid, action, detail,
+                                 _ip(request) if request else "", title)
+
 # ---------- Dynamic QR ----------
 class DynamicIn(BaseModel):
     target_url: str
@@ -384,8 +409,24 @@ class DynamicIn(BaseModel):
     max_scans: int | None = Field(default=None, gt=0)  # hết lượt quét thì mã tự tắt
 
 def check_url(u):
-    if urlparse(u).scheme not in ("http", "https"):
+    """Chống lạm dụng redirect: chỉ http/https, không nhúng thông tin đăng
+    nhập, không trỏ về localhost/địa chỉ nội bộ, giới hạn độ dài."""
+    if not u or len(u) > 2048:
+        raise HTTPException(422, "target_url không hợp lệ hoặc quá dài")
+    p = urlparse(u)
+    if p.scheme not in ("http", "https") or not p.hostname:
         raise HTTPException(422, "target_url phải là http/https")
+    if p.username or p.password:
+        raise HTTPException(422, "target_url không được chứa thông tin đăng nhập")
+    host = p.hostname.lower()
+    if host in ("localhost",) or host.endswith(".local") or host.endswith(".internal"):
+        raise HTTPException(422, "target_url không được trỏ về địa chỉ nội bộ")
+    try:
+        ip = ipaddress.ip_address(host)
+        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved:
+            raise HTTPException(422, "target_url không được trỏ về địa chỉ nội bộ")
+    except ValueError:
+        pass  # tên miền thường, không phải IP literal
 
 @app.post("/api/v1/dynamic", status_code=201)
 def create_dynamic(body: DynamicIn, request: Request, user=Depends(auth()),
@@ -406,6 +447,7 @@ def create_dynamic(body: DynamicIn, request: Request, user=Depends(auth()),
                   "expires_at,scan_count,active,max_scans) VALUES (?,?,?,?,?,?,?,0,1,?)",
                   (code, body.name, body.target_url, owner,
                    now_iso(), now_iso(), body.expires_at, body.max_scans))
+    _audit(user, "dynamic.create", f"Tạo mã {code} -> {body.target_url}", request)
     base = str(request.base_url).rstrip("/")
     return {"code": code, "short_url": f"{base}/r/{code}",
             "qr_url": f"{base}/api/v1/dynamic/{code}/qr.png", "target_url": body.target_url}
@@ -422,13 +464,19 @@ def list_dynamic(user=Depends(auth())):
     return [dict(r) for r in rows]
 
 @app.put("/api/v1/dynamic/{code}")
-def update_dynamic(code: str, body: DynamicIn, user=Depends(auth())):
+def update_dynamic(code: str, body: DynamicIn, request: Request, user=Depends(auth())):
     check_url(body.target_url)
     with db() as c:
-        own_or_404(c.execute("SELECT * FROM dynamic_qr WHERE code=?",
-                             (code,)).fetchone(), user)
+        row = own_or_404(c.execute("SELECT * FROM dynamic_qr WHERE code=?",
+                                   (code,)).fetchone(), user)
+        old_url = row["target_url"]
         c.execute("UPDATE dynamic_qr SET target_url=?, name=?, expires_at=?, max_scans=?, updated_at=? WHERE code=?",
                   (body.target_url, body.name, body.expires_at, body.max_scans, now_iso(), code))
+    if old_url != body.target_url:
+        _audit(user, "dynamic.target_changed",
+               f"Mã {code}: {old_url} -> {body.target_url}", request,
+               title="Link đích QR đã thay đổi",
+               owner_id=row["owner"] if str(row["owner"]).startswith("usr_") else None)
     return {"code": code, "target_url": body.target_url, "updated_at": now_iso()}
 
 @app.delete("/api/v1/dynamic/{code}")
@@ -441,7 +489,21 @@ def delete_dynamic(code: str, user=Depends(auth())):
         if not user.get("user_id") and user["role"] != "admin":
             raise HTTPException(403, "Cần quyền admin")
         c.execute("UPDATE dynamic_qr SET active=0 WHERE code=?", (code,))
+    _audit(user, "dynamic.deactivate", f"Tắt mã {code}", None,
+           title="Một mã QR đã bị tắt",
+           owner_id=row["owner"] if str(row["owner"]).startswith("usr_") else None)
     return {"code": code, "active": False}
+
+@app.post("/api/v1/dynamic/{code}/activate")
+def activate_dynamic(code: str, user=Depends(auth())):
+    with db() as c:
+        row = own_or_404(c.execute("SELECT * FROM dynamic_qr WHERE code=?",
+                                   (code,)).fetchone(), user)
+        c.execute("UPDATE dynamic_qr SET active=1, updated_at=? WHERE code=?",
+                  (now_iso(), code))
+    _audit(user, "dynamic.activate", f"Bật lại mã {code}", None,
+           owner_id=row["owner"] if str(row["owner"]).startswith("usr_") else None)
+    return {"code": code, "active": True}
 
 @app.get("/api/v1/dynamic/{code}/qr.png")
 async def dynamic_qr(code: str, request: Request):
@@ -531,15 +593,18 @@ async def fire_webhooks(event: str, payload: dict):
     with db() as c:
         hooks = c.execute("SELECT * FROM webhooks").fetchall()
     body = json.dumps({"event": event, "data": payload}).encode()
-    async with httpx.AsyncClient(timeout=5) as client:
+    async with httpx.AsyncClient(timeout=5, follow_redirects=False) as client:
         for h in hooks:
             if event not in json.loads(h["events"]): continue
             sig = hmac.new(h["secret"].encode(), body, hashlib.sha256).hexdigest()
             status, detail = "failed", ""
             try:
+                check_webhook_url(h["url"])  # DNS có thể đã đổi từ lúc tạo
                 r = await client.post(h["url"], content=body, headers={
                     "Content-Type": "application/json", "X-QR-Signature": sig, "X-QR-Event": event})
                 status, detail = ("ok" if r.status_code < 300 else "failed"), str(r.status_code)
+            except HTTPException as e:
+                detail = f"blocked: {e.detail}"
             except Exception as e:
                 detail = type(e).__name__
             with db() as c:
@@ -590,6 +655,8 @@ def simulate_paid(pid: str, background: BackgroundTasks, user=Depends(auth("admi
 # ---------- Ngân hàng, kiểm tra VietQR, tạo hàng loạt ----------
 @app.get("/api/v1/banks")
 def list_banks(user=Depends(auth())):
+    # Giữ định dạng danh sách như bản cũ; nguồn danh sách ghi ở BANKS_SOURCE
+    # trong app/vietqr.py và README. Không phải đối tác VietQR/NAPAS.
     return [{"code": c, "bin": b, "name": n} for c, (b, n) in sorted(BANKS.items())]
 
 class ParseIn(BaseModel):
@@ -648,6 +715,7 @@ class RegisterIn(BaseModel):
 class LoginIn(BaseModel):
     email: str = Field(max_length=254)
     password: str = Field(max_length=128)
+    totp_code: str | None = Field(default=None, max_length=12)
 
 class KeyIn(BaseModel):
     name: str = Field(default="Mặc định", max_length=80)
@@ -674,13 +742,21 @@ def register(body: RegisterIn):
             "note": "Lưu API key ngay, hệ thống không hiển thị lại được"}
 
 @app.post("/api/v1/auth/login")
-def login(body: LoginIn):
+def login(body: LoginIn, request: Request):
     with db() as c:
         u = product.get_user_by_email(c, body.email)
         if not u or not u.get("active") \
                 or not product.verify_password(body.password, u["password_hash"]):
             raise HTTPException(401, "Email hoặc mật khẩu không đúng")
+        if u.get("totp_enabled"):
+            secret = product.decrypt_totp_secret(c, u.get("totp_secret") or "")
+            if not product.verify_totp(secret, body.totp_code or ""):
+                product.audit(c, u["id"], "auth.totp_failed",
+                              "Đăng nhập sai mã xác thực 2 lớp", _ip(request))
+                raise HTTPException(401, "Cần mã xác thực 2 lớp (6 số) đúng "
+                                         "từ ứng dụng Authenticator")
         token = product.make_session_token(c, u["id"])
+        product.audit(c, u["id"], "auth.login", "Đăng nhập", _ip(request))
     return {"user": product.public_user(u), "token": token}
 
 def _require_customer(user):
@@ -701,7 +777,11 @@ def me(user=Depends(auth())):
 def create_key(body: KeyIn, user=Depends(auth())):
     u = _require_customer(user)
     with db() as c:
-        return product.create_api_key(c, u["id"], body.name or "Mặc định")
+        created = product.create_api_key(c, u["id"], body.name or "Mặc định")
+        product.audit_and_notify(c, u["id"], "api_key.create",
+                                 f"Tạo API key '{body.name}'", "",
+                                 "API key mới đã được tạo")
+    return created
 
 @app.get("/api/v1/keys")
 def list_keys(user=Depends(auth())):
@@ -715,6 +795,9 @@ def revoke_key(key_id: str, user=Depends(auth())):
     with db() as c:
         if not product.revoke_api_key(c, u["id"], key_id):
             raise HTTPException(404, "Không tìm thấy API key đang hoạt động")
+        product.audit_and_notify(c, u["id"], "api_key.revoke",
+                                 f"Thu hồi API key {key_id}", "",
+                                 "Một API key đã bị thu hồi")
     return {"id": key_id, "active": False}
 
 @app.get("/api/v1/usage")
@@ -745,8 +828,294 @@ def admin_set_plan(user_id: str, body: PlanIn, user=Depends(auth("admin"))):
         if cur.rowcount == 0:
             raise HTTPException(404, "Không tìm thấy người dùng")
         u = product.get_user(c, user_id)
+        product.audit_and_notify(c, user_id, "plan.changed",
+                                 f"Gói dịch vụ đổi thành {body.plan}", "",
+                                 "Gói dịch vụ của bạn đã thay đổi")
     log.info("Admin đổi gói %s -> %s", user_id, body.plan)
     return product.public_user(u)
+
+
+# ---------- Xác thực 2 lớp, nhật ký, cảnh báo ----------
+class TotpEnableIn(BaseModel):
+    code: str = Field(max_length=12)
+
+class TotpDisableIn(BaseModel):
+    password: str = Field(max_length=128)
+    code: str = Field(max_length=12)
+
+@app.post("/api/v1/auth/totp/setup")
+def totp_setup(user=Depends(auth())):
+    """Sinh secret TOTP (chưa bật). Quét bằng Google/Microsoft Authenticator
+    rồi gọi /enable kèm mã 6 số để xác nhận."""
+    u = _require_customer(user)
+    secret = product.new_totp_secret()
+    with db() as c:
+        c.execute("UPDATE users SET totp_secret=? WHERE id=?",
+                  (product.encrypt_totp_secret(c, secret), u["id"]))
+    label = f"OrbixQR:{u['email']}"
+    return {"secret": secret,
+            "otpauth_url": f"otpauth://totp/{label}?secret={secret}&issuer=OrbixQR&digits=6&period=30",
+            "note": "Lưu secret nơi an toàn; bật bằng POST /api/v1/auth/totp/enable"}
+
+@app.post("/api/v1/auth/totp/enable")
+def totp_enable(body: TotpEnableIn, request: Request, user=Depends(auth())):
+    u = _require_customer(user)
+    with db() as c:
+        fresh = product.get_user(c, u["id"])
+        secret = product.decrypt_totp_secret(c, fresh.get("totp_secret") or "")
+        if not secret or not product.verify_totp(secret, body.code):
+            raise HTTPException(422, "Mã xác thực không đúng; gọi /setup rồi thử lại")
+        c.execute("UPDATE users SET totp_enabled=1 WHERE id=?", (u["id"],))
+        product.audit_and_notify(c, u["id"], "auth.totp_enabled",
+                                 "Đã bật xác thực 2 lớp", _ip(request),
+                                 "Xác thực 2 lớp đã được bật")
+    return {"totp_enabled": True}
+
+@app.post("/api/v1/auth/totp/disable")
+def totp_disable(body: TotpDisableIn, request: Request, user=Depends(auth())):
+    u = _require_customer(user)
+    with db() as c:
+        fresh = product.get_user(c, u["id"])
+        if not product.verify_password(body.password, fresh["password_hash"]):
+            raise HTTPException(401, "Mật khẩu không đúng")
+        secret = product.decrypt_totp_secret(c, fresh.get("totp_secret") or "")
+        if fresh.get("totp_enabled") and not product.verify_totp(secret, body.code):
+            raise HTTPException(422, "Mã xác thực không đúng")
+        c.execute("UPDATE users SET totp_enabled=0, totp_secret=NULL WHERE id=?",
+                  (u["id"],))
+        product.audit_and_notify(c, u["id"], "auth.totp_disabled",
+                                 "Đã tắt xác thực 2 lớp", _ip(request),
+                                 "Xác thực 2 lớp đã bị tắt")
+    return {"totp_enabled": False}
+
+@app.get("/api/v1/audit")
+def my_audit(user=Depends(auth())):
+    u = _require_customer(user)
+    with db() as c:
+        return product.list_audit(c, u["id"])
+
+@app.get("/api/v1/notifications")
+def my_notifications(user=Depends(auth())):
+    u = _require_customer(user)
+    with db() as c:
+        return product.list_notifications(c, u["id"])
+
+@app.post("/api/v1/notifications/{notif_id}/read")
+def read_notification(notif_id: int, user=Depends(auth())):
+    u = _require_customer(user)
+    with db() as c:
+        if not product.mark_notification_read(c, u["id"], notif_id):
+            raise HTTPException(404, "Không tìm thấy cảnh báo")
+    return {"id": notif_id, "is_read": True}
+
+# ---------- Bảng QR in sẵn A6/A5 (bán cho quán) ----------
+# Mẫu thanh toán: VietQR TĨNH mã hóa thẳng tài khoản nhận, không qua
+# redirect — server sập bảng vẫn dùng được. Tạo mã không xác nhận đã
+# nhận tiền; Orbix QR không giữ/thu hộ tiền, không phải đối tác VietQR/NAPAS.
+PRINT_SIZES = {"A6": (1240, 1748), "A5": (1748, 2480)}  # 300 dpi
+_FONT_CANDIDATES = [
+    "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+]
+_FONT_REGULAR = [
+    "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+]
+
+def _font(size: int, bold: bool = True):
+    for path in (_FONT_CANDIDATES if bold else _FONT_REGULAR):
+        if Path(path).exists():
+            return ImageFont.truetype(path, size)
+    return ImageFont.load_default()
+
+class PrintBoardIn(BaseModel):
+    template: str = "payment"  # payment | menu | review
+    size: str = "A6"           # A6 | A5
+    shop_name: str = Field(default="Quán của bạn", max_length=60)
+    subtitle: str = Field(default="", max_length=120)
+    content: str | None = Field(default=None, max_length=2048)  # menu/review: URL đích
+    bank: str | None = None
+    account: str | None = None
+    account_name: str = Field(default="", max_length=60)
+    amount: int | None = Field(default=None, gt=0)
+    note: str = Field(default="", max_length=50)
+    logo_base64: str | None = Field(default=None, max_length=2_800_000)
+
+_PRINT_TITLES = {"payment": "Quét mã để thanh toán",
+                 "menu": "Quét mã xem menu",
+                 "review": "Quét mã đánh giá quán"}
+
+def render_print_board(body: PrintBoardIn) -> bytes:
+    if body.template not in _PRINT_TITLES:
+        raise HTTPException(422, "template phải là payment/menu/review")
+    if body.size not in PRINT_SIZES:
+        raise HTTPException(422, "size phải là A6 hoặc A5")
+    if body.template == "payment":
+        if not body.bank or not body.account:
+            raise HTTPException(422, "Mẫu thanh toán cần bank và account")
+        try:
+            content = vietqr_payload(body.bank, body.account, body.amount, body.note)
+        except ValueError as e:
+            raise HTTPException(422, str(e))
+        lines = [body.account_name, f"{body.bank} · {body.account}"]
+        if body.amount:
+            lines.append(f"Số tiền: {body.amount:,}đ".replace(",", "."))
+    else:
+        if not body.content:
+            raise HTTPException(422, "Mẫu menu/đánh giá cần content là link đích")
+        check_url(body.content)
+        content = body.content
+        lines = [body.subtitle] if body.subtitle else []
+    logo = None
+    if body.logo_base64:
+        try:
+            logo = base64.b64decode(body.logo_base64, validate=True)
+            Image.open(io.BytesIO(logo)).verify()
+        except Exception:
+            raise HTTPException(422, "logo_base64 không phải ảnh hợp lệ")
+    w, h = PRINT_SIZES[body.size]
+    img = Image.new("RGB", (w, h), "#0a1f3d")
+    draw = ImageDraw.Draw(img)
+    margin = w // 14
+    card = [margin, margin, w - margin, h - margin]
+    draw.rounded_rectangle(card, radius=64, fill="#ffffff")
+    cx = w // 2
+    def center(text, y, font, fill="#14243a"):
+        if not text:
+            return y
+        tw = draw.textlength(text, font=font)
+        draw.text((cx - tw / 2, y), text, font=font, fill=fill)
+        return y + font.size + 18
+    y = margin + 70
+    y = center(body.shop_name, y, _font(w // 16))
+    y = center(_PRINT_TITLES[body.template], y, _font(w // 22, bold=False), "#5b6d84")
+    qr_side = int(w * 0.72)
+    qr_png = make_qr_png(content, box_size=20, border=2, ec="M", logo_bytes=logo)
+    qr_img = Image.open(io.BytesIO(qr_png)).resize((qr_side, qr_side), Image.NEAREST)
+    img.paste(qr_img, (cx - qr_side // 2, y + 30))
+    y = y + 30 + qr_side + 50
+    for line in lines:
+        y = center(line, y, _font(w // 24, bold=False))
+    center("Orbix QR · Tạo mã không xác nhận đã nhận tiền", h - margin - 90,
+           _font(w // 34, bold=False), "#8aa0b8")
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+@app.post("/api/v1/print/board")
+async def print_board(body: PrintBoardIn, format: str = "pdf",
+                      user=Depends(auth())):
+    """Xuất bảng QR in sẵn A6/A5 (300 dpi) dạng PDF hoặc PNG, có logo quán."""
+    if format not in ("pdf", "png"):
+        raise HTTPException(422, "format phải là pdf hoặc png")
+    png = await run_in_threadpool(render_print_board, body)
+    if format == "png":
+        return Response(png, media_type="image/png", headers={
+            "Content-Disposition": f'attachment; filename="bang-qr-{body.template}-{body.size}.png"'})
+    def to_pdf():
+        img = Image.open(io.BytesIO(png)).convert("RGB")
+        out = io.BytesIO()
+        img.save(out, format="PDF", resolution=300.0)
+        return out.getvalue()
+    pdf = await run_in_threadpool(to_pdf)
+    return Response(pdf, media_type="application/pdf", headers={
+        "Content-Disposition": f'attachment; filename="bang-qr-{body.template}-{body.size}.pdf"'})
+
+# ---------- Tương thích POST /v2/generate kiểu vietqr.io ----------
+# Endpoint cũ của vietqr.io ngừng từ 01/01/2027 (kiểm chứng 31/12/2026).
+# Khách đổi URL sang máy chủ Orbix QR và thay x-api-key bằng API key Orbix
+# (qr_live_... hoặc key hệ thống); x-client-id được nhận nhưng không dùng.
+# Orbix QR không phải đối tác của VietQR/NAPAS.
+class V2GenerateIn(BaseModel):
+    accountNo: str | None = None
+    accountName: str | None = None
+    acqId: str | int | None = None
+    amount: str | int | None = None
+    addInfo: str | None = None
+    format: str | None = None
+    template: str | None = None
+
+_V2_TEMPLATES = {"qr_only": (480, 480), "compact": (540, 540),
+                 "compact2": (540, 640), "print": (600, 776)}
+
+def _v2_error(code: str, desc: str):
+    return JSONResponse({"code": code, "desc": desc}, status_code=200)
+
+@app.post("/v2/generate")
+async def v2_generate(body: V2GenerateIn, request: Request,
+                      x_api_key: str = Header(default=""),
+                      x_client_id: str = Header(default="")):
+    principal = _principal(x_api_key, "")
+    if not principal and os.getenv("QR_V2_COMPAT_PUBLIC") != "1":
+        return JSONResponse(
+            {"code": "01", "desc": "Thiếu hoặc sai x-api-key (dùng API key Orbix QR)"},
+            status_code=401)
+    if principal and principal.get("user_id") and principal["role"] != "admin":
+        plan = product.PLANS[principal["plan"]]
+        with db() as c:
+            if product.monthly_usage(c, principal["user_id"]) >= plan["monthly_quota"]:
+                return JSONResponse({"code": "01", "desc": "Đã hết hạn mức gói tháng này"},
+                                    status_code=429)
+            product.record_usage(c, principal["user_id"],
+                                 principal.get("api_key_id"), "/v2/generate")
+    if not body.accountNo:
+        return _v2_error("11", "Thiếu tham số Mã tài khoản")
+    if body.acqId in (None, ""):
+        return _v2_error("12", "Thiếu tham số Mã ngân hàng")
+    account = str(body.accountNo).strip()
+    if not account.isdigit() or not (6 <= len(account) <= 19):
+        return _v2_error("21", "Mã tài khoản không hợp lệ")
+    acq = str(body.acqId).strip()
+    if not (acq.isdigit() and len(acq) == 6):
+        return _v2_error("22", "Mã ngân hàng không hợp lệ")
+    amount = None
+    if body.amount not in (None, ""):
+        if not str(body.amount).isdigit() or int(body.amount) <= 0:
+            return _v2_error("24", "Số tiền không hợp lệ")
+        amount = int(body.amount)
+    add_info = (body.addInfo or "").strip()
+    if len(add_info) > 50:
+        return _v2_error("25", "Nội dung chuyển tiền không hợp lệ")
+    try:
+        qr_code = vietqr_payload(acq, account, amount, add_info)
+    except ValueError as e:
+        return _v2_error("21", str(e))
+    template = (body.template or "qr_only").lower()
+    if template not in _V2_TEMPLATES:
+        template = "qr_only"
+    def render():
+        tw, th = _V2_TEMPLATES[template]
+        if template == "qr_only":
+            png = make_qr_png(qr_code, box_size=12, border=2)
+            return Image.open(io.BytesIO(png)).resize((tw, th), Image.NEAREST)
+        img = Image.new("RGB", (tw, th), "#ffffff")
+        draw = ImageDraw.Draw(img)
+        side = tw - 80
+        png = make_qr_png(qr_code, box_size=12, border=2)
+        qr_img = Image.open(io.BytesIO(png)).resize((side, side), Image.NEAREST)
+        img.paste(qr_img, (40, 30))
+        y = 30 + side + 16
+        for text in ([body.accountName or "", f"{acq} · {account}"] if template != "compact" else []):
+            if text:
+                f = _font(24, bold=False)
+                draw.text(((tw - draw.textlength(text, font=f)) / 2, y), text,
+                          font=f, fill="#14243a")
+                y += 34
+        return img
+    img = await run_in_threadpool(render)
+    buf = io.BytesIO(); img.save(buf, format="PNG")
+    return {"code": "00", "desc": "Gen VietQR successful!",
+            "data": {"acqId": int(acq), "accountName": body.accountName or "",
+                     "qrCode": qr_code,
+                     "qrDataURL": "data:image/png;base64,"
+                                  + base64.b64encode(buf.getvalue()).decode()},
+            "note": "Orbix QR không phải đối tác của VietQR/NAPAS. "
+                    "Tạo mã không xác nhận đã nhận tiền."}
+
+@app.get("/shop", response_class=HTMLResponse)
+def shop_page():
+    """Trang chủ quán trên điện thoại: đổi link QR động, xem lượt quét."""
+    return SHOP
 
 @app.get("/", response_class=HTMLResponse)
 def landing():

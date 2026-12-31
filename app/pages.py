@@ -539,3 +539,105 @@ async function createDyn(){try{const d=await api('/api/v1/dynamic',{method:'POST
  msg('dmsg','Đã tạo: <code>'+d.short_url+'</code>',1);load()}catch(e){msg('dmsg',e.message)}}
 load();
 </script></body></html>"""
+
+# ---------- Trang chủ quán (mobile-first) ----------
+# Chủ quán đăng nhập trên điện thoại: đổi link đích QR động (menu/đánh giá),
+# xem lượt quét, nhận cảnh báo thay đổi, xem nhật ký. QR thanh toán VietQR
+# in trên bảng là mã TĨNH mã hóa thẳng tài khoản, không đổi qua trang này.
+SHOP = """<!doctype html><html lang="vi"><head>""" + _HEAD + """
+<title>Orbix QR — Trang chủ quán</title><style>""" + _CSS + """
+.shop{max-width:560px;margin:0 auto;padding:16px 16px 48px}
+.card{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);
+padding:18px;margin:0 0 16px;box-shadow:var(--shadow-sm)}
+label{display:block;font-size:14px;font-weight:600;margin:10px 0 4px}
+input,select{width:100%;padding:12px;border:1px solid var(--border);border-radius:12px;
+background:var(--surface-2);color:var(--ink);font-size:16px}
+button{width:100%;padding:13px;border:0;border-radius:12px;margin-top:12px;cursor:pointer;
+background:linear-gradient(90deg,var(--blue),var(--blue-2));color:#fff;font-size:16px;font-weight:700}
+button.ghost{background:var(--surface-2);color:var(--ink)}
+.row{display:flex;gap:10px}.row>*{flex:1}
+.big{font-size:34px;font-weight:800;line-height:1.1}
+.pill{display:inline-block;padding:2px 10px;border-radius:999px;font-size:12.5px;font-weight:700}
+.on{background:var(--ok-bg);color:var(--ok)}.off{background:var(--err-bg);color:var(--err)}
+.item{border-top:1px solid var(--border);padding:12px 0}.item:first-of-type{border-top:0}
+.warn{background:#fff4e0;color:#7a4a00;border-radius:12px;padding:12px;font-size:14px}
+@media (prefers-color-scheme:dark){.warn{background:#3a2c10;color:#ffd98a}}
+</style></head><body>
+<header class="topbar"><div class="wrap" style="display:flex;justify-content:space-between;align-items:center;padding-top:12px;padding-bottom:12px">
+<b style="color:#fff">Orbix QR — Chủ quán</b>
+<button class="ghost" style="width:auto;margin:0;padding:8px 14px" onclick="toggleTheme()">Sáng/Tối</button></div></header>
+<main class="shop">
+<div class="card" id="login-card">
+<h2>Đăng nhập</h2>
+<p class="muted">Đổi link menu/đánh giá và xem lượt quét ngay trên điện thoại.</p>
+<label>Email</label><input id="email" type="email" autocomplete="username">
+<label>Mật khẩu</label><input id="password" type="password" autocomplete="current-password">
+<label>Mã xác thực 2 lớp (nếu đã bật)</label><input id="totp" inputmode="numeric" autocomplete="one-time-code" placeholder="6 số">
+<button onclick="login()">Đăng nhập</button>
+<p class="muted" id="login-msg"></p>
+</div>
+<div id="app" style="display:none">
+<div class="card"><h2 id="hello">Xin chào</h2>
+<div class="row"><div><div class="big" id="total-scans">0</div><div class="muted">tổng lượt quét</div></div>
+<div><div class="big" id="total-codes">0</div><div class="muted">mã QR động</div></div></div>
+<p class="warn">QR thanh toán in trên bảng là mã tĩnh, tiền vào thẳng tài khoản của quán.
+Trang này chỉ đổi link menu/đánh giá. Tạo mã không xác nhận đã nhận tiền.</p>
+<button class="ghost" onclick="logout()">Đăng xuất</button></div>
+<div class="card"><h3>Cảnh báo thay đổi</h3><div id="notifs" class="muted">Chưa có cảnh báo.</div></div>
+<div class="card"><h3>Mã QR động của quán</h3><div id="codes"></div>
+<h3 style="margin-top:18px">Tạo mã mới</h3>
+<label>Tên mã (ví dụ: Menu)</label><input id="new-name">
+<label>Link đích</label><input id="new-url" placeholder="https://...">
+<button onclick="createCode()">Tạo mã QR động</button><p class="muted" id="create-msg"></p></div>
+<div class="card"><h3>Nhật ký thay đổi</h3><div id="audit" class="muted">—</div></div>
+</div></main>
+<script>
+const $=id=>document.getElementById(id);
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+async function api(path,opt={}){const t=localStorage.getItem('qr_token');
+ const r=await fetch(path,{...opt,headers:{'Content-Type':'application/json',
+ ...(t?{Authorization:'Bearer '+t}:{})}});
+ const d=await r.json().catch(()=>({}));
+ if(!r.ok)throw new Error(d.detail||('Lỗi '+r.status));return d}
+async function login(){try{const d=await api('/api/v1/auth/login',{method:'POST',
+ body:JSON.stringify({email:$('email').value,password:$('password').value,
+ totp_code:$('totp').value||null})});
+ localStorage.setItem('qr_token',d.token);load()}
+ catch(e){$('login-msg').textContent=e.message}}
+function logout(){localStorage.removeItem('qr_token');location.reload()}
+async function load(){try{const me=await api('/api/v1/auth/me');
+ $('login-card').style.display='none';$('app').style.display='block';
+ $('hello').textContent='Xin chào '+(me.name||me.email);
+ const codes=await api('/api/v1/dynamic');
+ $('total-codes').textContent=codes.length;
+ $('total-scans').textContent=codes.reduce((a,c)=>a+(c.scan_count||0),0);
+ $('codes').innerHTML=codes.length?codes.map(c=>`<div class="item">
+  <b>${esc(c.name||c.code)}</b> <span class="pill ${c.active?'on':'off'}">${c.active?'Đang bật':'Đã tắt'}</span>
+  <div class="muted">${c.scan_count||0} lượt quét · mã ${esc(c.code)}</div>
+  <label>Link đích</label><input id="url-${esc(c.code)}" value="${esc(c.target_url)}">
+  <div class="row"><button onclick="saveCode('${esc(c.code)}')">Lưu link mới</button>
+  <button class="ghost" onclick="toggleCode('${esc(c.code)}',${c.active?1:0})">${c.active?'Tắt mã':'Bật lại'}</button></div>
+  <p class="muted" id="msg-${esc(c.code)}"></p></div>`).join('')
+  :'<p class="muted">Chưa có mã nào. Tạo mã menu/đánh giá ở dưới.</p>';
+ const ns=await api('/api/v1/notifications');
+ $('notifs').innerHTML=ns.length?ns.map(n=>`<div class="item"><b>${esc(n.title)}</b>
+  <div>${esc(n.body)}</div><div class="muted">${esc((n.created_at||'').slice(0,19).replace('T',' '))}</div></div>`).join('')
+  :'Chưa có cảnh báo.';
+ const au=await api('/api/v1/audit');
+ $('audit').innerHTML=au.length?au.map(a=>`<div class="item"><b>${esc(a.action)}</b>
+  <div>${esc(a.detail)}</div><div class="muted">${esc((a.created_at||'').slice(0,19).replace('T',' '))}</div></div>`).join(''):'—';
+ }catch(e){localStorage.removeItem('qr_token')}}
+async function saveCode(code){try{await api('/api/v1/dynamic/'+code,{method:'PUT',
+ body:JSON.stringify({target_url:$('url-'+code).value})});
+ $('msg-'+code).textContent='Đã lưu. Bảng in sẵn không cần in lại.';load()}
+ catch(e){$('msg-'+code).textContent=e.message}}
+async function toggleCode(code,active){try{
+ if(active){await api('/api/v1/dynamic/'+code,{method:'DELETE'})}
+ else{await api('/api/v1/dynamic/'+code+'/activate',{method:'POST'})}
+ load()}catch(e){alert(e.message)}}
+async function createCode(){try{const d=await api('/api/v1/dynamic',{method:'POST',
+ body:JSON.stringify({name:$('new-name').value,target_url:$('new-url').value})});
+ $('create-msg').textContent='Đã tạo: '+d.short_url;load()}
+ catch(e){$('create-msg').textContent=e.message}}
+if(localStorage.getItem('qr_token'))load();
+</script></body></html>"""

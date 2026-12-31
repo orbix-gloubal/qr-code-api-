@@ -15,7 +15,7 @@ sao lưu (`scripts/backup.py`), cấu hình deploy VPS/Render/Railway
 (`HUONG-DAN-TRIEN-KHAI.md`). API v1.1.0 giữ tương thích ngược.
 
 **Bản 1.1.0** thêm: **VietQR thật chuẩn EMVCo/NAPAS** (quét được bằng app ngân
-hàng, có CRC, 36 ngân hàng), QR WiFi, QR danh thiếp vCard, QR kèm logo ở giữa,
+hàng, có CRC, nay 78 ngân hàng), QR WiFi, QR danh thiếp vCard, QR kèm logo ở giữa,
 xuất SVG cho in ấn, tạo hàng loạt từ CSV ra ZIP, Dynamic QR giới hạn lượt quét
 + thống kê theo ngày/thiết bị/trình duyệt, Dockerfile để deploy.
 
@@ -38,7 +38,7 @@ python3 -m venv .venv
 
 | Method | Đường dẫn | Mô tả | Quyền |
 |---|---|---|---|
-| GET | `/` · `/dashboard` | Trang chủ/bảng giá · dashboard khách hàng | công khai |
+| GET | `/` · `/dashboard` · `/shop` | Trang chủ/bảng giá · dashboard · trang chủ quán trên điện thoại (đổi link QR động, xem lượt quét, cảnh báo) | công khai |
 | GET | `/health` | Kiểm tra server + DB + phiên bản | công khai |
 | GET | `/api/v1/plans` | Bảng gói dịch vụ (giá đề xuất) | công khai |
 | POST | `/api/v1/auth/register` · `/api/v1/auth/login` | Đăng ký/đăng nhập khách hàng | công khai |
@@ -46,7 +46,7 @@ python3 -m venv .venv
 | POST/GET/DELETE | `/api/v1/keys[/{id}]` | Tạo/xem/thu hồi API key của mình | khách |
 | GET/PUT | `/api/v1/admin/users[/{id}/plan]` | Danh sách khách · nâng/hạ gói thủ công | admin |
 | POST | `/api/v1/qr/generate` | Tạo QR: `type` = text/url/**vietqr**/**wifi**/**vcard**/payment/custom; `?format=png` hoặc `?format=svg`, mặc định JSON base64; `save:true` lưu ảnh; `logo_base64` chèn logo giữa mã | user |
-| GET | `/api/v1/banks` | Danh sách 36 ngân hàng hỗ trợ VietQR (mã + BIN) | user |
+| GET | `/api/v1/banks` | Danh sách 78 ngân hàng/ví hỗ trợ VietQR (mã + BIN, nguồn api.vietqr.io/v3/banks truy cập 31/12/2026) | user |
 | POST | `/api/v1/qr/vietqr/parse` | Giải mã + kiểm tra CRC payload VietQR/EMVCo | user |
 | POST | `/api/v1/qr/batch` | Upload CSV cột `content[,name]` (tối đa 200 dòng) → ZIP PNG + manifest | user |
 | GET | `/api/v1/qr/files/{name}` | Lấy ảnh QR đã lưu | user |
@@ -154,3 +154,40 @@ bằng văn bản của tác giả.
 All rights reserved. This source code is publicly visible for viewing and
 evaluation purposes only. No permission is granted to copy, distribute, modify,
 or use it commercially without prior written consent from the author.
+
+
+## Theo góp ý Claude (31/12/2026): bán bảng QR in sẵn cho quán
+
+- **Trang chủ quán `/shop`** (mobile-first): chủ quán đăng nhập trên điện
+  thoại, tự đổi link đích QR động (menu/đánh giá), xem lượt quét, nhận
+  cảnh báo khi link đích/gói/2FA/API key thay đổi, xem nhật ký thay đổi.
+- **Bảng QR in sẵn A6/A5**: `POST /api/v1/print/board` (`template` =
+  payment/menu/review, `size` = A6/A5, `logo_base64` logo quán,
+  `?format=pdf|png`, 300 dpi). Mẫu thanh toán là **VietQR tĩnh mã hóa
+  thẳng tài khoản nhận, không qua redirect** — server sập bảng vẫn dùng
+  được.
+- **Endpoint tương thích `POST /v2/generate`** kiểu vietqr.io (endpoint cũ
+  của họ ngừng từ 01/01/2027): nhận `accountNo/accountName/acqId/amount/
+  addInfo/template`, trả `code/desc/data{acqId,accountName,qrCode,
+  qrDataURL}` và mã lỗi 11/12/21/22/24/25 như cũ. Khách đổi URL sang máy
+  chủ Orbix QR và thay `x-api-key` bằng API key Orbix (`qr_live_...`);
+  đặt `QR_V2_COMPAT_PUBLIC=1` nếu muốn mở công khai (không khuyến nghị).
+- **Danh sách 78 ngân hàng/ví** từ nguồn công khai
+  https://api.vietqr.io/v3/banks (truy cập 31/12/2026), giữ mã cũ
+  AGR/VTB/NAM/BAC/COOP/WOORI/SHINHAN.
+- **Xác thực 2 lớp TOTP**: `POST /api/v1/auth/totp/setup|enable|disable`;
+  đăng nhập tài khoản đã bật 2FA cần thêm `totp_code`. Secret được mã hóa
+  khi lưu DB. **Nhật ký thay đổi** `GET /api/v1/audit` và **cảnh báo**
+  `GET /api/v1/notifications` cho đổi đích QR/gói/2FA/API key — chống tráo
+  tài khoản nhận tiền.
+- **Chống lạm dụng**: link đích redirect chặn localhost/IP nội bộ/thông tin
+  đăng nhập nhúng; webhook kiểm tra lại DNS khi bắn và không theo redirect
+  (chống SSRF/DNS rebinding); ảnh giải mã giới hạn định dạng + 40 triệu
+  điểm ảnh.
+
+> **Giới hạn pháp lý/trung thực:** Orbix QR **không phải đối tác của
+> VietQR/NAPAS**. Tạo mã QR **không xác nhận đã nhận tiền**; hệ thống
+> **không giữ hay thu hộ tiền** — tiền chuyển thẳng vào tài khoản ngân
+> hàng của chủ quán. Xác nhận tiền về cần đối soát sao kê/cổng thanh toán
+> riêng. Giá gói bảng QR quán 299.000đ năm đầu là **đề xuất chưa duyệt**
+> (xem `BAN-HANG.md`).

@@ -84,7 +84,18 @@ def init_product_db(c):
     CREATE INDEX IF NOT EXISTS idx_usage_user_month
       ON usage_events(user_id, created_at);
     CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
+    CREATE TABLE IF NOT EXISTS audit_log(
+      id INTEGER PRIMARY KEY AUTOINCREMENT, user_id TEXT, action TEXT,
+      detail TEXT, ip TEXT, created_at TEXT);
+    CREATE TABLE IF NOT EXISTS notifications(
+      id INTEGER PRIMARY KEY AUTOINCREMENT, user_id TEXT, title TEXT,
+      body TEXT, is_read INTEGER DEFAULT 0, created_at TEXT);
     """)
+    cols = [r[1] for r in c.execute("PRAGMA table_info(users)")]
+    if "totp_secret" not in cols:
+        c.execute("ALTER TABLE users ADD COLUMN totp_secret TEXT")
+    if "totp_enabled" not in cols:
+        c.execute("ALTER TABLE users ADD COLUMN totp_enabled INTEGER DEFAULT 0")
 
 
 def get_secret(c) -> bytes:
@@ -147,7 +158,8 @@ def get_user_by_email(c, email: str):
 def public_user(u: dict) -> dict:
     return {"id": u["id"], "email": u["email"], "name": u.get("name") or "",
             "plan": u.get("plan") or DEFAULT_PLAN,
-            "is_admin": bool(u.get("is_admin")), "created_at": u.get("created_at")}
+            "is_admin": bool(u.get("is_admin")), "created_at": u.get("created_at"),
+            "totp_enabled": bool(u.get("totp_enabled"))}
 
 
 # ---------- API key theo khách hàng (chỉ lưu hash SHA-256) ----------
@@ -217,3 +229,106 @@ def usage_summary(c, user: dict) -> dict:
             "remaining": max(0, plan["monthly_quota"] - used),
             "rate_per_minute": plan["rate_per_minute"],
             "max_dynamic": plan["max_dynamic"], "batch_max": plan["batch_max"]}
+
+
+# ---------- Xác thực 2 lớp TOTP (RFC 6238, chỉ dùng thư viện chuẩn) ----------
+# Chống chiếm tài khoản rồi tráo đích QR / tài khoản nhận tiền (góp ý Claude).
+# Secret TOTP được mã hóa khi lưu DB bằng khóa ký hệ thống (QR_SECRET_KEY),
+# không lưu dạng rõ.
+def _totp_keystream(secret: bytes, nonce: bytes, n: int) -> bytes:
+    out, counter = b"", 0
+    while len(out) < n:
+        out += hmac.new(secret, nonce + counter.to_bytes(4, "big"),
+                        hashlib.sha256).digest()
+        counter += 1
+    return out[:n]
+
+
+def encrypt_totp_secret(c, raw_b32: str) -> str:
+    nonce = secrets.token_bytes(12)
+    data = raw_b32.encode()
+    ks = _totp_keystream(get_secret(c), nonce, len(data))
+    cipher = bytes(a ^ b for a, b in zip(data, ks))
+    return "enc:" + base64.b64encode(nonce + cipher).decode()
+
+
+def decrypt_totp_secret(c, stored: str) -> str:
+    if not stored:
+        return ""
+    if not stored.startswith("enc:"):
+        return stored  # dữ liệu cũ (nếu có)
+    blob = base64.b64decode(stored[4:])
+    nonce, cipher = blob[:12], blob[12:]
+    ks = _totp_keystream(get_secret(c), nonce, len(cipher))
+    return bytes(a ^ b for a, b in zip(cipher, ks)).decode()
+
+
+def new_totp_secret() -> str:
+    return base64.b32encode(secrets.token_bytes(20)).decode().rstrip("=")
+
+
+def totp_code(secret_b32: str, at: float | None = None, digits: int = 6) -> str:
+    counter = int((at if at is not None else time.time()) // 30)
+    key = base64.b32decode(secret_b32 + "=" * (-len(secret_b32) % 8))
+    digest = hmac.new(key, counter.to_bytes(8, "big"), hashlib.sha1).digest()
+    offset = digest[-1] & 0x0F
+    value = int.from_bytes(digest[offset:offset + 4], "big") & 0x7FFFFFFF
+    return str(value % (10 ** digits)).zfill(digits)
+
+
+def verify_totp(secret_b32: str, code: str) -> bool:
+    code = (code or "").strip().replace(" ", "")
+    if not code.isdigit() or len(code) != 6 or not secret_b32:
+        return False
+    now = time.time()
+    # Chấp nhận lệch một bước 30 giây (đồng hồ điện thoại lệch nhẹ)
+    return any(hmac.compare_digest(totp_code(secret_b32, now + delta), code)
+               for delta in (-30, 0, 30))
+
+
+def totp_status(u: dict) -> dict:
+    return {"totp_enabled": bool(u.get("totp_enabled"))}
+
+
+# ---------- Nhật ký thay đổi + cảnh báo chủ quán ----------
+# Mọi thay đổi nhạy cảm (đổi đích QR động, đổi gói, bật/tắt 2FA, tạo/thu hồi
+# API key) đều ghi audit log; thay đổi đích QR/gói/2FA còn tạo cảnh báo
+# (notification) cho chủ tài khoản xem trong trang chủ quán/dashboard.
+def audit(c, user_id, action: str, detail: str = "", ip: str = ""):
+    c.execute("INSERT INTO audit_log(user_id,action,detail,ip,created_at) "
+              "VALUES (?,?,?,?,?)",
+              (user_id, action, (detail or "")[:500], ip or "", now_iso()))
+
+
+def notify(c, user_id, title: str, body: str = ""):
+    if not user_id:
+        return
+    c.execute("INSERT INTO notifications(user_id,title,body,created_at) "
+              "VALUES (?,?,?,?)", (user_id, title[:200], (body or "")[:500], now_iso()))
+
+
+def audit_and_notify(c, user_id, action: str, detail: str = "", ip: str = "",
+                     title: str = ""):
+    audit(c, user_id, action, detail, ip)
+    if title:
+        notify(c, user_id, title, detail)
+
+
+def list_audit(c, user_id: str, limit: int = 100):
+    rows = c.execute("SELECT id,action,detail,ip,created_at FROM audit_log "
+                     "WHERE user_id=? ORDER BY id DESC LIMIT ?",
+                     (user_id, limit)).fetchall()
+    return [dict(r) for r in rows]
+
+
+def list_notifications(c, user_id: str, limit: int = 50):
+    rows = c.execute("SELECT id,title,body,is_read,created_at FROM notifications "
+                     "WHERE user_id=? ORDER BY id DESC LIMIT ?",
+                     (user_id, limit)).fetchall()
+    return [dict(r) for r in rows]
+
+
+def mark_notification_read(c, user_id: str, notif_id: int) -> bool:
+    cur = c.execute("UPDATE notifications SET is_read=1 WHERE id=? AND user_id=?",
+                    (notif_id, user_id))
+    return cur.rowcount > 0

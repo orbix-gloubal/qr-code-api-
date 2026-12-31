@@ -4,7 +4,24 @@
 > giá bán chính thức. Sửa giá/hạn mức trong `app/product.py` (PLANS) và
 > trang chủ tự cập nhật theo `/api/v1/plans`.
 
-## Bảng gói đề xuất
+## Gói chính cho quán: Bảng QR Quán (một gói, một giá đề xuất)
+
+**299.000đ trọn gói năm đầu (đề xuất chưa duyệt)** — bán kết quả, không bán API:
+- 1 bảng QR thanh toán VietQR **tĩnh** in sẵn A6/A5 có logo/tên quán
+  (tiền vào thẳng tài khoản quán, không qua redirect, server sập vẫn dùng được)
+- 1 QR động menu hoặc đánh giá Google; chủ quán tự đổi link trên điện thoại
+  tại `/shop`, xem lượt quét, nhận cảnh báo khi link bị đổi
+- Cài đặt tận nơi tại Đà Nẵng, hướng dẫn 10 phút, bật xác thực 2 lớp cho chủ quán
+- Gia hạn QR động từ năm thứ hai: 300.000đ/năm (đề xuất); bảng thêm báo giá riêng
+
+Không chào "API" cho chủ quán. Gói API thuê bao dưới đây chỉ chào cho
+lập trình viên/chủ web, gồm endpoint tương thích `POST /v2/generate`
+(endpoint cũ của vietqr.io ngừng từ 01/01/2027) để khách đổi URL là chạy.
+
+> Orbix QR không phải đối tác của VietQR/NAPAS. Tạo mã không xác nhận đã
+> nhận tiền; hệ thống không giữ/thu hộ tiền.
+
+## Bảng gói API đề xuất (cho lập trình viên/chủ web)
 
 | Gói | Giá đề xuất | Lượt gọi API/tháng | Dynamic QR | Tốc độ | Điểm bán |
 |---|---|---|---|---|---|
@@ -32,7 +49,7 @@ Gợi ý bán kèm dịch vụ một lần (đề xuất): cài đặt + in QR b
 > danh thiếp/kèm logo, PNG+SVG), giải mã QR từ ảnh, Dynamic QR đổi nội dung
 > đích không in lại mã kèm thống kê lượt quét và giới hạn lượt, webhook ký
 > HMAC, xác thực API key theo khách + phân quyền + hạn mức gói, dashboard
-> quản trị, Docker sẵn để deploy. Có 24 test tự động chạy thật. Anh/chị xem
+> quản trị, Docker sẵn để deploy. Có 30 test tự động chạy thật. Anh/chị xem
 > giao diện demo và tài liệu API trước khi quyết định; em tùy chỉnh theo hệ
 > thống của anh/chị (ngân hàng, thương hiệu, tích hợp thanh toán) trong
 > thời gian thỏa thuận. Giá chào: [điền theo ngân sách job]. Bảo hành sửa
@@ -43,12 +60,11 @@ thuận, không gửi repo công khai nếu khách chưa chốt.
 
 ## Mẫu chào khách shop/quán nhỏ (Zalo/Facebook)
 
-> Chào anh/chị, em làm dịch vụ mã QR cho quán/shop: một mã QR in trên bàn
-> khách quét xem menu/khuyến mãi — đổi nội dung bất cứ lúc nào không cần in
-> lại, xem được bao nhiêu lượt quét mỗi ngày; kèm QR VietQR nhận tiền đúng
-> số tiền từng bàn/đơn và QR WiFi cho khách. Gói dùng thử miễn phí, gói
-> quán nhỏ [49.000đ/tháng — giá đề xuất]. Em setup tận nơi/online và in thử
-> một mã để anh/chị quét kiểm chứng trước khi quyết định ạ.
+> Chào anh/chị, em làm bảng QR in sẵn cho quán: một bảng thanh toán VietQR
+> tiền vào thẳng tài khoản của quán, kèm mã menu/đánh giá đổi link trên
+> điện thoại không cần in lại, xem được lượt quét. Trọn gói năm đầu
+> [299.000đ — giá đề xuất], em cài tận nơi, in thử một bảng để anh/chị
+> quét kiểm chứng trước khi quyết định ạ.
 
 ## Câu hỏi khó thường gặp
 
