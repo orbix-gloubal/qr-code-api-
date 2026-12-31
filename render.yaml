@@ -1,0 +1,23 @@
+# Render.com: New > Blueprint > chọn repo này. Cần gói có Persistent Disk
+# để giữ database SQLite (gói free không có disk, dữ liệu mất khi restart).
+services:
+  - type: web
+    name: orbix-qr
+    runtime: docker
+    plan: starter
+    healthCheckPath: /health
+    envVars:
+      - key: QR_ENV
+        value: production
+      - key: QR_API_KEYS
+        sync: false   # tự nhập key admin khi deploy
+      - key: QR_SECRET_KEY
+        generateValue: true
+      - key: QR_DB_PATH
+        value: /data/qr.db
+      - key: QR_STORAGE_DIR
+        value: /data/qr-files
+    disk:
+      name: orbix-qr-data
+      mountPath: /data
+      sizeGB: 1

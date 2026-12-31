@@ -1,12 +1,17 @@
-"""QR Code API - Backend mẫu chào giá freelance.
+"""QR Code API v2.0.0 — sản phẩm dịch vụ QR/VietQR bán được.
 
 Tính năng: tạo QR (text/URL/VietQR thật chuẩn EMVCo/WiFi/vCard/thanh toán
 mô phỏng/custom JSON, kèm logo, xuất PNG/SVG), giải mã QR từ ảnh upload,
 tạo hàng loạt từ CSV, Dynamic QR (đổi đích không tạo lại mã, giới hạn lượt
-quét, thống kê theo ngày/thiết bị), API key + phân quyền, webhook, mô phỏng
-thanh toán, lưu trữ ảnh QR, rate limit, xử lý đồng thời (async + threadpool).
+quét, thống kê theo ngày/thiết bị), webhook, mô phỏng thanh toán, lưu trữ
+ảnh QR, rate limit, xử lý đồng thời (async + threadpool).
+
+Lớp sản phẩm (app/product.py): tài khoản người dùng, API key theo khách
+hàng, gói dịch vụ + hạn mức tháng, đo lượng dùng, dashboard quản trị,
+nâng gói thủ công bởi admin. Tương thích ngược API v1.1.0 (key môi trường
+QR_API_KEYS vẫn dùng được; ở QR_ENV=production key demo bị tắt).
 """
-import asyncio, base64, csv, hashlib, hmac, io, ipaddress, json, os, re, secrets, socket, sqlite3, time, uuid, zipfile
+import asyncio, base64, csv, hashlib, hmac, io, ipaddress, json, logging, os, re, secrets, socket, sqlite3, time, uuid, zipfile
 from collections import defaultdict, deque
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -23,19 +28,33 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from PIL import Image, ImageDraw
 
+from app import product
+from app.pages import DASHBOARD, LANDING
 from app.vietqr import BANKS, parse_vietqr, vcard_payload, vietqr_payload, wifi_payload
 from pydantic import BaseModel, Field
 from qrcode.constants import ERROR_CORRECT_H, ERROR_CORRECT_L, ERROR_CORRECT_M, ERROR_CORRECT_Q
 
+logging.basicConfig(level=os.getenv("QR_LOG_LEVEL", "INFO"),
+                    format="%(asctime)s %(levelname)s %(name)s %(message)s")
+log = logging.getLogger("qr-api")
+
 BASE = Path(__file__).resolve().parent.parent
-STORAGE = BASE / "storage" / "qr"
+STORAGE = Path(os.getenv("QR_STORAGE_DIR", BASE / "storage" / "qr"))
 STORAGE.mkdir(parents=True, exist_ok=True)
 DB_PATH = Path(os.getenv("QR_DB_PATH", BASE / "storage" / "qr.db"))
 MAX_UPLOAD = 5 * 1024 * 1024
+MAX_BODY = int(os.getenv("QR_MAX_BODY_BYTES", str(6 * 1024 * 1024)))
 RATE_LIMIT = int(os.getenv("QR_RATE_LIMIT_PER_MINUTE", "120"))
+ENV = os.getenv("QR_ENV", "development")
 
 def _keys():
-    raw = os.getenv("QR_API_KEYS", "demo-user-key:user,demo-admin-key:admin")
+    raw = os.getenv("QR_API_KEYS")
+    if raw is None:
+        if ENV == "production":
+            log.warning("QR_ENV=production nhưng chưa đặt QR_API_KEYS: "
+                        "key demo bị tắt, chỉ dùng API key khách hàng/admin tạo qua hệ thống")
+            return {}
+        raw = "demo-user-key:user,demo-admin-key:admin"
     out = {}
     for part in raw.split(","):
         if ":" in part:
@@ -77,38 +96,130 @@ def init_db():
         cols = [r[1] for r in c.execute("PRAGMA table_info(dynamic_qr)")]
         if "max_scans" not in cols:
             c.execute("ALTER TABLE dynamic_qr ADD COLUMN max_scans INTEGER")
+        product.init_product_db(c)
 init_db()
 
-app = FastAPI(title="QR Code API", version="1.1.0",
-              description="RESTful API tạo/giải mã QR, VietQR chuẩn EMVCo, QR WiFi/vCard/logo, tạo hàng loạt CSV, Dynamic QR + thống kê, webhook, mô phỏng thanh toán.")
+app = FastAPI(title="Orbix QR — QR Code API", version="2.0.0",
+              description="Dịch vụ tạo/giải mã QR, VietQR chuẩn EMVCo, QR WiFi/vCard/logo, tạo hàng loạt CSV, Dynamic QR + thống kê, webhook, tài khoản khách hàng + API key theo gói dịch vụ.")
 app.add_middleware(CORSMiddleware,
                    allow_origins=os.getenv("QR_CORS_ORIGINS", "*").split(","),
                    allow_methods=["*"], allow_headers=["*"])
 
 _hits = defaultdict(deque)
+_rate_cache = {}  # hash(key khách) -> (giới hạn/phút theo gói, hết hạn cache)
+
+def _plan_rate(raw_key: str) -> int:
+    if not raw_key.startswith("qr_live_"):
+        return RATE_LIMIT
+    h = hashlib.sha256(raw_key.encode()).hexdigest()
+    cached = _rate_cache.get(h)
+    if cached and cached[1] > time.time():
+        return cached[0]
+    rate = RATE_LIMIT
+    try:
+        with db() as c:
+            p = product.resolve_api_key(c, raw_key)
+        if p:
+            rate = product.PLANS[p["plan"]]["rate_per_minute"]
+    except Exception:
+        log.exception("Không tra được gói cho rate limit")
+    _rate_cache[h] = (rate, time.time() + 60)
+    return rate
+
 @app.middleware("http")
 async def guard(request: Request, call_next):
-    now = time.time(); key = request.headers.get("x-api-key", request.client.host if request.client else "?")
-    q = _hits[key]
+    started = time.time()
+    request_id = secrets.token_hex(6)
+    length = request.headers.get("content-length")
+    if length and length.isdigit() and int(length) > MAX_BODY:
+        return JSONResponse({"detail": "Dữ liệu gửi lên quá lớn"}, status_code=413)
+    now = time.time()
+    raw_key = request.headers.get("x-api-key", "")
+    bucket = raw_key or (request.client.host if request.client else "?")
+    limit = _plan_rate(raw_key) if raw_key else RATE_LIMIT
+    q = _hits[bucket]
     while q and q[0] < now - 60: q.popleft()
-    if len(q) >= RATE_LIMIT:
-        return JSONResponse({"detail": "Rate limit exceeded"}, status_code=429)
+    if len(q) >= limit:
+        return JSONResponse(
+            {"detail": "Vượt giới hạn tốc độ của gói, thử lại sau ít phút"},
+            status_code=429, headers={"Retry-After": "60"})
     q.append(now)
-    resp = await call_next(request)
+    try:
+        resp = await call_next(request)
+    except Exception:
+        log.exception("Lỗi không xử lý được %s %s [%s]",
+                      request.method, request.url.path, request_id)
+        resp = JSONResponse({"detail": "Lỗi hệ thống, vui lòng thử lại"},
+                            status_code=500)
     resp.headers["X-Content-Type-Options"] = "nosniff"
     resp.headers["X-Frame-Options"] = "DENY"
     resp.headers["Referrer-Policy"] = "no-referrer"
+    resp.headers["X-Request-ID"] = request_id
+    if ENV == "production":
+        resp.headers["Strict-Transport-Security"] = "max-age=31536000"
+    log.info("%s %s -> %s %.0fms [%s]", request.method, request.url.path,
+             resp.status_code, (time.time() - started) * 1000, request_id)
     return resp
 
+# Endpoint tính vào hạn mức tháng của gói (đăng nhập/xem hạn mức không tính)
+_COUNTED = ("/api/v1/qr/", "/api/v1/dynamic", "/api/v1/payments", "/api/v1/banks")
+
+def _principal(x_api_key: str, authorization: str):
+    """Nhận diện người gọi: key môi trường (chủ hệ thống), API key khách
+    hàng (qr_live_...) hoặc phiên dashboard (Bearer token)."""
+    role = API_KEYS.get(x_api_key)
+    if role:
+        return {"key": x_api_key, "role": role, "user_id": None, "plan": None}
+    with db() as c:
+        if x_api_key:
+            p = product.resolve_api_key(c, x_api_key)
+            if p:
+                return p
+        if authorization.lower().startswith("bearer "):
+            uid = product.parse_session_token(c, authorization[7:].strip())
+            if uid:
+                u = product.get_user(c, uid)
+                if u and u.get("active"):
+                    return {"key": "", "role": "admin" if u.get("is_admin") else "user",
+                            "user_id": uid, "api_key_id": None,
+                            "plan": u.get("plan") if u.get("plan") in product.PLANS
+                            else product.DEFAULT_PLAN}
+    return None
+
 def auth(min_role="user"):
-    def dep(x_api_key: str = Header(default="")):
-        role = API_KEYS.get(x_api_key)
-        if not role:
-            raise HTTPException(401, "API key không hợp lệ (header X-API-Key)")
-        if ROLE_RANK.get(role, 0) < ROLE_RANK[min_role]:
+    def dep(request: Request, x_api_key: str = Header(default=""),
+            authorization: str = Header(default="")):
+        p = _principal(x_api_key, authorization)
+        if not p:
+            raise HTTPException(401, "Chưa đăng nhập hoặc API key không hợp lệ "
+                                     "(header X-API-Key hoặc Authorization: Bearer)")
+        if ROLE_RANK.get(p["role"], 0) < ROLE_RANK[min_role]:
             raise HTTPException(403, f"Cần quyền {min_role}")
-        return {"key": x_api_key, "role": role}
+        # Hạn mức gói cho khách hàng (key môi trường/chủ hệ thống không giới hạn)
+        if p.get("user_id") and p["role"] != "admin" \
+                and request.url.path.startswith(_COUNTED):
+            plan = product.PLANS[p["plan"]]
+            with db() as c:
+                used = product.monthly_usage(c, p["user_id"])
+                if used >= plan["monthly_quota"]:
+                    raise HTTPException(
+                        429, f"Đã hết hạn mức gói {plan['name']} tháng này "
+                             f"({used}/{plan['monthly_quota']} lượt). "
+                             "Nâng gói để tiếp tục.")
+                product.record_usage(c, p["user_id"], p.get("api_key_id"),
+                                     request.url.path)
+        return p
     return dep
+
+def own_or_404(row, user):
+    """Khách hàng chỉ thấy/sửa Dynamic QR của mình (trả 404 để không lộ
+    sự tồn tại của mã người khác). Key môi trường giữ quyền như bản cũ."""
+    if not row:
+        raise HTTPException(404, "Không tìm thấy mã")
+    if user.get("user_id") and user["role"] != "admin" \
+            and row["owner"] != user["user_id"]:
+        raise HTTPException(404, "Không tìm thấy mã")
+    return row
 
 EC = {"L": ERROR_CORRECT_L, "M": ERROR_CORRECT_M, "Q": ERROR_CORRECT_Q, "H": ERROR_CORRECT_H}
 
@@ -191,7 +302,23 @@ def build_content(body: GenerateIn) -> str:
     return body.content
 
 @app.get("/health")
-def health(): return {"status": "ok", "time": now_iso()}
+def health():
+    try:
+        with db() as c:
+            c.execute("SELECT 1")
+        db_ok = True
+    except Exception:
+        log.exception("Health check: DB lỗi")
+        db_ok = False
+    return {"status": "ok" if db_ok else "degraded", "version": "2.0.0",
+            "env": ENV, "db": db_ok, "time": now_iso()}
+
+@app.get("/api/v1/plans")
+def list_plans():
+    """Bảng gói dịch vụ (giá đề xuất, chưa duyệt)."""
+    return {"plans": [{"id": pid, **p} for pid, p in product.PLANS.items()],
+            "note": "Giá đề xuất, chưa phải giá bán chính thức. Nâng gói bằng "
+                    "chuyển khoản rồi liên hệ quản trị kích hoạt."}
 
 @app.post("/api/v1/qr/generate")
 async def generate(body: GenerateIn, format: str = "json", user=Depends(auth())):
@@ -265,10 +392,19 @@ def create_dynamic(body: DynamicIn, request: Request, user=Depends(auth()),
                    x_user_id: str = Header(default="")):
     check_url(body.target_url)
     code = secrets.token_urlsafe(6).replace("-", "").replace("_", "")[:8]
+    owner = user.get("user_id") or x_user_id or user["role"]
     with db() as c:
+        if user.get("user_id") and user["role"] != "admin":
+            plan = product.PLANS[user["plan"]]
+            count = c.execute("SELECT COUNT(*) FROM dynamic_qr "
+                              "WHERE owner=? AND active=1", (owner,)).fetchone()[0]
+            if count >= plan["max_dynamic"]:
+                raise HTTPException(
+                    429, f"Gói {plan['name']} tối đa {plan['max_dynamic']} "
+                         "Dynamic QR đang hoạt động. Nâng gói để tạo thêm.")
         c.execute("INSERT INTO dynamic_qr(code,name,target_url,owner,created_at,updated_at,"
                   "expires_at,scan_count,active,max_scans) VALUES (?,?,?,?,?,?,?,0,1,?)",
-                  (code, body.name, body.target_url, x_user_id or user["role"],
+                  (code, body.name, body.target_url, owner,
                    now_iso(), now_iso(), body.expires_at, body.max_scans))
     base = str(request.base_url).rstrip("/")
     return {"code": code, "short_url": f"{base}/r/{code}",
@@ -277,23 +413,34 @@ def create_dynamic(body: DynamicIn, request: Request, user=Depends(auth()),
 @app.get("/api/v1/dynamic")
 def list_dynamic(user=Depends(auth())):
     with db() as c:
-        rows = c.execute("SELECT * FROM dynamic_qr ORDER BY created_at DESC LIMIT 100").fetchall()
+        if user.get("user_id") and user["role"] != "admin":
+            rows = c.execute("SELECT * FROM dynamic_qr WHERE owner=? "
+                             "ORDER BY created_at DESC LIMIT 500",
+                             (user["user_id"],)).fetchall()
+        else:
+            rows = c.execute("SELECT * FROM dynamic_qr ORDER BY created_at DESC LIMIT 100").fetchall()
     return [dict(r) for r in rows]
 
 @app.put("/api/v1/dynamic/{code}")
 def update_dynamic(code: str, body: DynamicIn, user=Depends(auth())):
     check_url(body.target_url)
     with db() as c:
-        cur = c.execute("UPDATE dynamic_qr SET target_url=?, name=?, expires_at=?, max_scans=?, updated_at=? WHERE code=?",
-                        (body.target_url, body.name, body.expires_at, body.max_scans, now_iso(), code))
-        if cur.rowcount == 0: raise HTTPException(404, "Không tìm thấy mã")
+        own_or_404(c.execute("SELECT * FROM dynamic_qr WHERE code=?",
+                             (code,)).fetchone(), user)
+        c.execute("UPDATE dynamic_qr SET target_url=?, name=?, expires_at=?, max_scans=?, updated_at=? WHERE code=?",
+                  (body.target_url, body.name, body.expires_at, body.max_scans, now_iso(), code))
     return {"code": code, "target_url": body.target_url, "updated_at": now_iso()}
 
 @app.delete("/api/v1/dynamic/{code}")
-def delete_dynamic(code: str, user=Depends(auth("admin"))):
+def delete_dynamic(code: str, user=Depends(auth())):
+    # Khách tắt mã của mình; tắt mã người khác cần quyền admin (như bản cũ
+    # key môi trường user không xóa được — giữ tương thích).
     with db() as c:
-        cur = c.execute("UPDATE dynamic_qr SET active=0 WHERE code=?", (code,))
-        if cur.rowcount == 0: raise HTTPException(404, "Không tìm thấy mã")
+        row = own_or_404(c.execute("SELECT * FROM dynamic_qr WHERE code=?",
+                                   (code,)).fetchone(), user)
+        if not user.get("user_id") and user["role"] != "admin":
+            raise HTTPException(403, "Cần quyền admin")
+        c.execute("UPDATE dynamic_qr SET active=0 WHERE code=?", (code,))
     return {"code": code, "active": False}
 
 @app.get("/api/v1/dynamic/{code}/qr.png")
@@ -325,8 +472,8 @@ def redirect_dynamic(code: str, request: Request, background: BackgroundTasks):
 @app.get("/api/v1/dynamic/{code}/stats")
 def dynamic_stats(code: str, user=Depends(auth())):
     with db() as c:
-        row = c.execute("SELECT * FROM dynamic_qr WHERE code=?", (code,)).fetchone()
-        if not row: raise HTTPException(404, "Không tìm thấy mã")
+        row = own_or_404(c.execute("SELECT * FROM dynamic_qr WHERE code=?",
+                                   (code,)).fetchone(), user)
         scans = c.execute("SELECT scanned_at,user_agent FROM scans WHERE code=? ORDER BY id DESC LIMIT 50",
                           (code,)).fetchall()
         by_day = c.execute("SELECT substr(scanned_at,1,10) AS day, COUNT(*) AS scans FROM scans "
@@ -467,7 +614,11 @@ async def batch_csv(file: UploadFile = File(...), user=Depends(auth())):
         raise HTTPException(422, "File không phải CSV UTF-8 hợp lệ")
     if not rows or "content" not in (rows[0] or {}):
         raise HTTPException(422, "CSV cần cột 'content' (và tùy chọn cột 'name')")
-    if len(rows) > 200: raise HTTPException(422, "Tối đa 200 mã mỗi lần")
+    batch_max = 200
+    if user.get("user_id") and user["role"] != "admin":
+        batch_max = product.PLANS[user["plan"]]["batch_max"]
+    if len(rows) > batch_max:
+        raise HTTPException(422, f"Tối đa {batch_max} mã mỗi lần theo gói hiện tại")
     def build_zip():
         buf = io.BytesIO(); manifest = []
         with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
@@ -488,22 +639,119 @@ async def batch_csv(file: UploadFile = File(...), user=Depends(auth())):
         "Content-Disposition": 'attachment; filename="qr-batch.zip"',
         "X-QR-Count": str(count)})
 
+# ---------- Tài khoản khách hàng, API key, hạn mức, admin ----------
+class RegisterIn(BaseModel):
+    email: str = Field(max_length=254)
+    password: str = Field(min_length=8, max_length=128)
+    name: str = Field(default="", max_length=120)
+
+class LoginIn(BaseModel):
+    email: str = Field(max_length=254)
+    password: str = Field(max_length=128)
+
+class KeyIn(BaseModel):
+    name: str = Field(default="Mặc định", max_length=80)
+
+class PlanIn(BaseModel):
+    plan: str
+
+def _check_email(email: str):
+    if not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", email or ""):
+        raise HTTPException(422, "Email không hợp lệ")
+
+@app.post("/api/v1/auth/register", status_code=201)
+def register(body: RegisterIn):
+    _check_email(body.email)
+    with db() as c:
+        if product.get_user_by_email(c, body.email):
+            raise HTTPException(409, "Email đã được đăng ký, hãy đăng nhập")
+        u = product.create_user(c, body.email, body.password, body.name)
+        key = product.create_api_key(c, u["id"], "Mặc định")
+        token = product.make_session_token(c, u["id"])
+    log.info("Đăng ký tài khoản mới %s", u["id"])
+    return {"user": product.public_user(u), "token": token,
+            "api_key": key["api_key"],
+            "note": "Lưu API key ngay, hệ thống không hiển thị lại được"}
+
+@app.post("/api/v1/auth/login")
+def login(body: LoginIn):
+    with db() as c:
+        u = product.get_user_by_email(c, body.email)
+        if not u or not u.get("active") \
+                or not product.verify_password(body.password, u["password_hash"]):
+            raise HTTPException(401, "Email hoặc mật khẩu không đúng")
+        token = product.make_session_token(c, u["id"])
+    return {"user": product.public_user(u), "token": token}
+
+def _require_customer(user):
+    if not user.get("user_id"):
+        raise HTTPException(403, "Endpoint này dành cho tài khoản khách hàng "
+                                 "(đăng nhập dashboard hoặc dùng API key qr_live_...)")
+    with db() as c:
+        u = product.get_user(c, user["user_id"])
+    if not u:
+        raise HTTPException(401, "Tài khoản không còn tồn tại")
+    return u
+
+@app.get("/api/v1/auth/me")
+def me(user=Depends(auth())):
+    return product.public_user(_require_customer(user))
+
+@app.post("/api/v1/keys", status_code=201)
+def create_key(body: KeyIn, user=Depends(auth())):
+    u = _require_customer(user)
+    with db() as c:
+        return product.create_api_key(c, u["id"], body.name or "Mặc định")
+
+@app.get("/api/v1/keys")
+def list_keys(user=Depends(auth())):
+    u = _require_customer(user)
+    with db() as c:
+        return product.list_api_keys(c, u["id"])
+
+@app.delete("/api/v1/keys/{key_id}")
+def revoke_key(key_id: str, user=Depends(auth())):
+    u = _require_customer(user)
+    with db() as c:
+        if not product.revoke_api_key(c, u["id"], key_id):
+            raise HTTPException(404, "Không tìm thấy API key đang hoạt động")
+    return {"id": key_id, "active": False}
+
+@app.get("/api/v1/usage")
+def usage(user=Depends(auth())):
+    u = _require_customer(user)
+    with db() as c:
+        return product.usage_summary(c, u)
+
+@app.get("/api/v1/admin/users")
+def admin_users(user=Depends(auth("admin"))):
+    with db() as c:
+        rows = c.execute("SELECT * FROM users ORDER BY created_at DESC LIMIT 500").fetchall()
+        out = []
+        for r in rows:
+            u = dict(r)
+            out.append({**product.public_user(u),
+                        "usage": product.usage_summary(c, u)})
+    return out
+
+@app.put("/api/v1/admin/users/{user_id}/plan")
+def admin_set_plan(user_id: str, body: PlanIn, user=Depends(auth("admin"))):
+    """Nâng/hạ gói thủ công sau khi khách chuyển khoản (chưa có cổng
+    thanh toán tự động — xem BAN-HANG.md)."""
+    if body.plan not in product.PLANS:
+        raise HTTPException(422, f"plan phải là một trong: {', '.join(product.PLANS)}")
+    with db() as c:
+        cur = c.execute("UPDATE users SET plan=? WHERE id=?", (body.plan, user_id))
+        if cur.rowcount == 0:
+            raise HTTPException(404, "Không tìm thấy người dùng")
+        u = product.get_user(c, user_id)
+    log.info("Admin đổi gói %s -> %s", user_id, body.plan)
+    return product.public_user(u)
+
 @app.get("/", response_class=HTMLResponse)
-def demo():
-    return """<!doctype html><html lang="vi"><meta charset="utf-8">
-<title>QR Code API Demo</title>
-<body style="font-family:system-ui;max-width:720px;margin:40px auto;padding:0 16px">
-<h1>QR Code API — Demo</h1>
-<p>API key demo: <code>demo-user-key</code> · Tài liệu: <a href="/docs">/docs</a></p>
-<input id="t" value="https://example.com" style="width:70%;padding:8px">
-<button onclick="gen()">Tạo QR</button><br><br><img id="i" width="260">
-<script>
-async function gen(){
- const r=await fetch('/api/v1/qr/generate',{method:'POST',
-  headers:{'Content-Type':'application/json','X-API-Key':'demo-user-key'},
-  body:JSON.stringify({type:'url',content:document.getElementById('t').value})});
- const d=await r.json();
- document.getElementById('i').src='data:image/png;base64,'+d.image_base64;
-}
-gen();
-</script></body></html>"""
+def landing():
+    return LANDING
+
+@app.get("/dashboard", response_class=HTMLResponse)
+def dashboard():
+    return DASHBOARD

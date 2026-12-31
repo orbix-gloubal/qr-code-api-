@@ -1,0 +1,28 @@
+# VPS: docker compose up -d  (app + Caddy tự cấp HTTPS Let's Encrypt)
+# Trước khi chạy: sửa deploy/Caddyfile thành tên miền thật, tạo file .env
+# từ .env.example, trỏ DNS A record về IP VPS.
+services:
+  app:
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    volumes:
+      - qr-data:/data
+    expose:
+      - "8000"
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on:
+      - app
+volumes:
+  qr-data:
+  caddy-data:
+  caddy-config:

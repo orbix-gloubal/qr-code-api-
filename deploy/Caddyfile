@@ -1,0 +1,5 @@
+# Thay bằng tên miền thật của bạn, ví dụ: qr.orbix.vn
+qr.example.com {
+	reverse_proxy app:8000
+	encode gzip
+}

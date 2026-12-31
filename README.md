@@ -1,7 +1,18 @@
-# QR Code API (Backend Python / FastAPI)
+# Orbix QR — QR Code API (Backend Python / FastAPI)
 
-Dự án mẫu Backend xử lý QR Code: tạo QR, giải mã QR từ ảnh, Dynamic QR,
-webhook, mô phỏng thanh toán, xác thực API key + phân quyền.
+Dịch vụ QR/VietQR bán được: tạo QR, giải mã QR từ ảnh, Dynamic QR, webhook,
+mô phỏng thanh toán, tài khoản khách hàng + API key theo gói dịch vụ,
+dashboard quản trị, trang giới thiệu/bảng giá.
+
+**Bản 2.0.0** biến bản demo thành sản phẩm thật: đăng ký/đăng nhập khách
+hàng (mật khẩu hash PBKDF2), API key riêng từng khách (chỉ lưu hash, thu
+hồi được), gói Miễn phí/Cơ bản/Pro với hạn mức tháng + tốc độ + số Dynamic
+QR (giá đề xuất, chưa duyệt — xem `BAN-HANG.md`), đo lượng dùng, khách chỉ
+thấy Dynamic QR của mình, dashboard tại `/dashboard`, trang chủ/bảng giá
+tại `/`, nâng gói thủ công bởi admin, cấu hình production qua biến môi
+trường (`.env.example`, key demo tự tắt ở `QR_ENV=production`), logging,
+sao lưu (`scripts/backup.py`), cấu hình deploy VPS/Render/Railway
+(`HUONG-DAN-TRIEN-KHAI.md`). API v1.1.0 giữ tương thích ngược.
 
 **Bản 1.1.0** thêm: **VietQR thật chuẩn EMVCo/NAPAS** (quét được bằng app ngân
 hàng, có CRC, 36 ngân hàng), QR WiFi, QR danh thiếp vCard, QR kèm logo ở giữa,
@@ -16,16 +27,24 @@ python3 -m venv .venv
 .venv/bin/uvicorn app.main:app --reload --port 8000
 ```
 
-- Trang demo: http://localhost:8000/
+- Trang chủ/bảng giá: http://localhost:8000/ · Dashboard khách hàng:
+  http://localhost:8000/dashboard (đăng ký miễn phí, lấy API key riêng)
 - Tài liệu API tự động (Swagger): http://localhost:8000/docs
-- API key demo: `demo-user-key` (quyền user), `demo-admin-key` (quyền admin).
-  Đổi bằng biến môi trường: `QR_API_KEYS="key1:user,key2:admin"`.
+- API key demo (chỉ ở môi trường dev): `demo-user-key`, `demo-admin-key`.
+  Chạy thật đặt `QR_ENV=production` và `QR_API_KEYS="<key-admin>:admin"`
+  (key demo tự tắt), `QR_SECRET_KEY` — xem `.env.example`.
 
 ## Endpoint chính
 
 | Method | Đường dẫn | Mô tả | Quyền |
 |---|---|---|---|
-| GET | `/health` | Kiểm tra server | công khai |
+| GET | `/` · `/dashboard` | Trang chủ/bảng giá · dashboard khách hàng | công khai |
+| GET | `/health` | Kiểm tra server + DB + phiên bản | công khai |
+| GET | `/api/v1/plans` | Bảng gói dịch vụ (giá đề xuất) | công khai |
+| POST | `/api/v1/auth/register` · `/api/v1/auth/login` | Đăng ký/đăng nhập khách hàng | công khai |
+| GET | `/api/v1/auth/me` · `/api/v1/usage` | Tài khoản · hạn mức đã dùng tháng này | khách |
+| POST/GET/DELETE | `/api/v1/keys[/{id}]` | Tạo/xem/thu hồi API key của mình | khách |
+| GET/PUT | `/api/v1/admin/users[/{id}/plan]` | Danh sách khách · nâng/hạ gói thủ công | admin |
 | POST | `/api/v1/qr/generate` | Tạo QR: `type` = text/url/**vietqr**/**wifi**/**vcard**/payment/custom; `?format=png` hoặc `?format=svg`, mặc định JSON base64; `save:true` lưu ảnh; `logo_base64` chèn logo giữa mã | user |
 | GET | `/api/v1/banks` | Danh sách 36 ngân hàng hỗ trợ VietQR (mã + BIN) | user |
 | POST | `/api/v1/qr/vietqr/parse` | Giải mã + kiểm tra CRC payload VietQR/EMVCo | user |
@@ -90,16 +109,16 @@ curl -X PUT http://localhost:8000/api/v1/dynamic/<code> \
   -d '{"target_url":"https://example.com/khuyen-mai-2"}'
 ```
 
-## Deploy bằng Docker
+## Deploy chạy thật
+
+Hướng dẫn từng bước VPS (Docker + Caddy HTTPS tự động), Render, Railway,
+gắn tên miền, sao lưu, vận hành: xem **`HUONG-DAN-TRIEN-KHAI.md`**.
+Gói dịch vụ + mẫu chào giá/chào khách: xem **`BAN-HANG.md`** (giá đề xuất).
 
 ```bash
-docker build -t qr-code-api .
-docker run -d -p 8000:8000 -v qr-data:/data \
-  -e QR_API_KEYS="key-cua-ban:user,key-admin:admin" qr-code-api
+cp .env.example .env   # sửa QR_API_KEYS, QR_SECRET_KEY
+docker compose up -d --build   # app + Caddy, sửa deploy/Caddyfile trước
 ```
-
-Chạy được trên VPS, Render, Railway, Fly.io (đều nhận Dockerfile).
-Nhớ đặt `QR_API_KEYS` thật, không dùng key demo khi lên production.
 
 ## Bảo mật & hiệu năng
 
@@ -114,7 +133,7 @@ Nhớ đặt `QR_API_KEYS` thật, không dùng key demo khi lên production.
 
 ```bash
 .venv/bin/pip install pytest
-.venv/bin/python -m pytest tests -q   # 18 test: vòng tròn tạo/giải mã, VietQR+CRC, WiFi/vCard, logo, SVG, batch CSV, Dynamic QR + giới hạn lượt + thống kê, phân quyền, thanh toán, SSRF
+.venv/bin/python -m pytest tests -q   # 24 test: vòng tròn tạo/giải mã, VietQR+CRC, WiFi/vCard, logo, SVG, batch CSV, Dynamic QR + giới hạn lượt + thống kê, phân quyền, thanh toán, SSRF
 ```
 
 ## Lưu ý
